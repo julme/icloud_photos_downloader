@@ -830,3 +830,100 @@ def test_cli_accepts_independent_sync_roots_and_shared_copy_roots(
     with mock.patch("icloudpd.cli.run_with_configs", return_value=0) as start:
         assert run_main(args).exit_code == 0
     start.assert_called_once()
+
+
+def test_quarantine_reuses_an_existing_manifest_and_preserves_versions(
+    tmp_path: Path,
+    media_writer: mock.MagicMock,
+) -> None:
+    root = tmp_path / "data"
+    trash = tmp_path / "icloudpd-trash"
+    videos = tmp_path / "live"
+    extra = ("--xmp-sidecar", "--live-photo-directory", str(videos))
+    mode = (*extra, "--auto-delete-directory", str(trash))
+    removed, kept = photo("removed"), photo("kept", "kept.JPG")
+    assert run(tmp_path, library(removed, kept), extra) == 0
+    sources = [p for base in (root, videos) for p in base.rglob("photo.*") if p.is_file()]
+    saved = {p: p.read_bytes() for p in sources}
+    assert {"photo.JPG", "photo.JPG.xmp", "photo.MOV"} <= {p.name for p in saved}
+    current = library(kept, deleted=(removed,))
+    assert run(tmp_path, current, mode) == 0
+    assert all(p.exists() for p in saved)
+    manifest = manifest_path(tmp_path).read_bytes()
+    assert run(tmp_path, current, (*mode, "--dry-run")) == 0
+    assert not trash.exists()
+    assert manifest_path(tmp_path).read_bytes() == manifest
+
+    still = next(p for p in saved if p.name == "photo.JPG")
+    cached = trash / still.relative_to(root)
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(saved[still])
+    former = cached.with_suffix(".JPG.xmp")
+    former.write_bytes(b"earlier metadata")
+    assert run(tmp_path, current, mode) == 0
+    assert not any(p.exists() for p in saved)
+    assert cached.read_bytes() == saved[still]
+    assert former.read_bytes() == b"earlier metadata"
+    (archived_xmp,) = former.parent.glob("photo.JPG-icloudpd-*.xmp")
+    assert archived_xmp.read_bytes() == saved[still.with_suffix(".JPG.xmp")]
+    for path, contents in saved.items():
+        if path.is_relative_to(videos):
+            assert (trash / path.relative_to(videos)).read_bytes() == contents
+    assert "removed" not in json.loads(manifest_path(tmp_path).read_text())["files"]
+
+
+def test_quarantine_resumes_a_partial_transfer(
+    tmp_path: Path, media_writer: mock.MagicMock
+) -> None:
+    asset, kept = photo("removed"), photo("kept", "kept.JPG")
+    trash = tmp_path / "trash"
+    extra = ("--auto-delete-directory", str(trash))
+    assert run(tmp_path, library(asset, kept), extra) == 0
+    current = library(kept, deleted=(asset,))
+    assert run(tmp_path, current, extra) == 0
+    root = tmp_path / "data"
+    (movie,) = root.rglob("photo.MOV")
+    unlink = Path.unlink
+
+    def stop_after_copy(path: Path, missing_ok: bool = False) -> None:
+        if path == movie:
+            raise OSError("interrupted before unlink")
+        unlink(path, missing_ok=missing_ok)
+
+    with mock.patch.object(Path, "unlink", stop_after_copy):
+        assert run(tmp_path, current, extra) == 1
+    assert movie.exists() and not list(root.rglob("photo.JPG"))
+    assert (trash / movie.relative_to(root)).read_bytes() == movie.read_bytes()
+    assert json.loads(manifest_path(tmp_path).read_text())["generation"] == 2
+    assert run(tmp_path, current, extra) == 0
+    assert not movie.exists() and len(list(trash.rglob("photo.*"))) == 2
+
+
+@pytest.mark.parametrize(
+    "relation", ["no-auto-delete", "same", "child", "parent", "video", "other-user", "symlink"]
+)
+def test_quarantine_requires_separate_destinations(tmp_path: Path, relation: str) -> None:
+    root = tmp_path / "data"
+    dest = {"same": root, "child": root / "trash", "parent": tmp_path}.get(
+        relation, tmp_path / "trash"
+    )
+    args = [
+        "--username",
+        "one@example.com",
+        "--directory",
+        str(root),
+        "--auto-delete-directory",
+        str(dest),
+    ]
+    if relation == "symlink":
+        dest.symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    if relation != "no-auto-delete":
+        args += ["--auto-delete"]
+    if relation == "video":
+        args += ["--video-directory", str(dest / "videos")]
+    if relation == "other-user":
+        args += ["--username", "two@example.com", "--directory", str(dest)]
+    with mock.patch("icloudpd.cli.run_with_configs") as start:
+        result = run_main(args)
+    assert result.exit_code == 2 and "--auto-delete-directory" in result.output
+    start.assert_not_called()

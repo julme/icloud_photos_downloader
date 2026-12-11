@@ -695,6 +695,21 @@ code 2 without doing anything. The rejected combinations are listed with each op
     [Modes of operation](mode)
     ```
 
+(auto-delete-directory-parameter)=
+`--auto-delete-directory DIRECTORY`
+:   Keep local files eligible for [`--auto-delete`](auto-delete-parameter) in this directory.
+    Use a path without symbolic links, separate from all download trees and other users'
+    quarantine directories. Media, Live Photo videos and XMP sidecars keep their paths
+    relative to their download root. A matching copy is reused.
+    If the same name holds different bytes, both copies are kept. A failed transfer leaves
+    the source available for retry and the run exits with code 1. `--dry-run` previews the
+    destinations without creating files. This setting also works with an existing manifest.
+
+    ```shell
+    icloudpd --username me@example.com --directory /data/photos --auto-delete \
+        --auto-delete-directory /data/icloudpd-trash
+    ```
+
 (delete-after-download-parameter)=
 `--delete-after-download`
     

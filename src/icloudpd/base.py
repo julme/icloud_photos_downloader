@@ -60,6 +60,7 @@ from icloudpd.mfa_provider import MFAProvider
 from icloudpd.password_provider import PasswordProvider
 from icloudpd.paths import clean_windows_filename, local_download_path, remove_unicode_chars
 from icloudpd.prune import PruneSnapshot, library_photo_ids
+from icloudpd.quarantine import QuarantineError
 from icloudpd.server import serve_app
 from icloudpd.status import Status, StatusExchange
 from icloudpd.string_helpers import parse_timestamp_or_timedelta, truncate_middle
@@ -2366,11 +2367,15 @@ def core_single_run(
                                     user_config.dry_run,
                                     library_object,
                                     auto_delete_manifest,
+                                    quarantine=user_config.auto_delete_directory,
                                     cancelled=lambda: status_exchange.get_progress().cancel,
                                 )
                                 if not user_config.dry_run:
                                     auto_delete_manifest.commit_generation()
                                     auto_delete_manifest.save()
+                            except QuarantineError as error:
+                                logger.error("Could not quarantine file: %s", error)
+                                return 1
                             except Exception as error:
                                 logger.warning("Skipping auto-delete: %s", error)
                                 logger.debug("Auto-delete finalization failed", exc_info=True)

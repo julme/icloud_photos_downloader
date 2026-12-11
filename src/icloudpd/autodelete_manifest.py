@@ -371,6 +371,15 @@ class AutoDeleteManifest:
                 return set()
         return {str(self._local_path(relative)) for relative in paths}
 
+    def quarantine_entry(self, asset_id: str, filename: str) -> tuple[Path, FileRecord]:
+        key = self._relative(filename)
+        path = self._local_path(key)
+        root = max(
+            (root for root in self._resolved_roots if path.is_relative_to(root)),
+            key=lambda p: len(p.parts),
+        )
+        return path.relative_to(root), self.files[asset_id][key]
+
     def matches_file(self, asset_id: str, path: str) -> bool:
         relative = self._relative(path)
         candidate = self._local_path(relative)

@@ -197,6 +197,12 @@ def add_options_for_user(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         action="store_true",
     )
     cloned.add_argument(
+        "--auto-delete-directory",
+        type=pathlib.Path,
+        metavar="DIRECTORY",
+        help="Keep files eligible for --auto-delete in a separate local directory.",
+    )
+    cloned.add_argument(
         "--prune-orphans",
         help="Move tracked downloads that disappeared from a shared library into .icloudpd-pruned/. "
         + "Newly written files are tracked by default; existing files require explicit adoption. "
@@ -598,6 +604,7 @@ def map_to_config(user_ns: argparse.Namespace) -> UserConfig:
         xmp_sidecar=user_ns.xmp_sidecar or user_ns.xmp_sidecar_only,
         force_size=user_ns.force_size,
         auto_delete=user_ns.auto_delete,
+        auto_delete_directory=user_ns.auto_delete_directory,
         prune_orphans=user_ns.prune_orphans,
         prune_orphans_adopt_existing=user_ns.prune_orphans_adopt_existing,
         folder_structure=user_ns.folder_structure,
@@ -763,7 +770,12 @@ def _destination_key(path: pathlib.Path) -> tuple[int, int, tuple[str, ...]]:
 
 
 def auto_delete_destination_error(configs: Sequence[UserConfig]) -> str | None:
-    if len(configs) < 2 or not any(config.auto_delete for config in configs):
+    quarantines = [
+        config.auto_delete_directory for config in configs if config.auto_delete_directory
+    ]
+    if any(config.auto_delete_directory and not config.auto_delete for config in configs):
+        return "--auto-delete-directory requires --auto-delete"
+    if not quarantines and (len(configs) < 2 or not any(config.auto_delete for config in configs)):
         return None
     try:
         destinations = [
@@ -785,11 +797,19 @@ def auto_delete_destination_error(configs: Sequence[UserConfig]) -> str | None:
             }
             for config in configs
         ]
+        # A quarantine must also be disjoint from every download tree and other quarantine.
+        for quarantine in quarantines:
+            destination = pathlib.Path(os.path.abspath(quarantine))
+            if destination.resolve() != destination:
+                return f"--auto-delete-directory must not contain symbolic links: {quarantine}"
+            destinations.append({destination})
         for left, right in combinations(destinations, 2):
             for roots, others in ((left, right), (right, left)):
                 keys = {_destination_key(path) for path in roots}
                 for path in others:
                     if any(_destination_key(parent) in keys for parent in (path, *path.parents)):
+                        if quarantines:
+                            return f"--auto-delete-directory requires non-overlapping destinations: {path}"
                         return f"--auto-delete requires non-overlapping destinations across users: {path}"
     except (OSError, RuntimeError) as error:
         return f"--auto-delete cannot verify destination directories: {error}"

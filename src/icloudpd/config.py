@@ -31,6 +31,7 @@ class _DefaultConfig:
     xmp_sidecar: bool
     force_size: bool
     auto_delete: bool
+    auto_delete_directory: pathlib.Path | None = None
     prune_orphans: bool = False
     live_photo_directory: str | None = None
     screenshot_directory: str | None = None

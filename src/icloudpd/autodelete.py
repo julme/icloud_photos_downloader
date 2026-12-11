@@ -2,9 +2,11 @@
 
 import logging
 import os
+from pathlib import Path
 from typing import Callable
 
 from icloudpd.autodelete_manifest import AutoDeleteManifest
+from icloudpd.quarantine import QuarantineError, quarantine_file
 from pyicloud_ipd.services.photos import PhotoLibrary
 
 
@@ -26,6 +28,7 @@ def autodelete_photos(
     manifest: AutoDeleteManifest,
     *,
     cancelled: Callable[[], bool] | None = None,
+    quarantine: Path | None = None,
 ) -> None:
     """Process unchanged, uniquely owned files after two complete absence observations."""
     manifest.validate_generation()
@@ -89,7 +92,15 @@ def autodelete_photos(
                     asset_id, path
                 ):
                     raise ValueError("manifest path is no longer safely eligible")
-                if not (delete_file_dry_run if dry_run else delete_file)(logger, path):
+                if quarantine is not None:
+                    try:
+                        relative, expected = manifest.quarantine_entry(asset_id, path)
+                        quarantine_file(
+                            logger, Path(path), quarantine, relative, asset_id, expected, dry_run
+                        )
+                    except (OSError, ValueError) as error:
+                        raise QuarantineError(f"{path}: {error}") from error
+                elif not (delete_file_dry_run if dry_run else delete_file)(logger, path):
                     break
                 if not dry_run:
                     manifest.record_deleted_path(asset_id, path)
