@@ -408,6 +408,8 @@ def test_xmp_refresh_with_real_writer(
     assert run(tmp_path, active, extra) == 0
     target = tmp_path / "data/2018/07/12/photo.JPG.xmp"
     before = target.read_bytes()
+    os.utime(target, (1_500_000_000, 1_500_000_000))
+    original_mtime = target.stat().st_mtime_ns
     original_record = file_record(target)
     edited = change in ("external", "external-filtered")
     interrupted = change in {"short-listing", "cancel", "external-after-cancel", "abrupt-stop"}
@@ -415,7 +417,8 @@ def test_xmp_refresh_with_real_writer(
         # The toolkit still identifies icloudpd. The original writer would
         # otherwise overwrite this document during a metadata refresh.
         target.write_bytes(before + b"\n<!-- edited locally -->\n")
-    elif change == "favorite":
+    elif change == "favorite" or interrupted:
+        # Interrupt a real metadata update even if the generator version is ignored.
         removed._asset_record["fields"]["isFavorite"] = {"value": 1}
     elif change == "missing":
         target.unlink()
@@ -455,7 +458,7 @@ def test_xmp_refresh_with_real_writer(
             )
     if interrupted:
         assert manifest_path(tmp_path).read_bytes() == manifest_before
-        assert target.read_bytes() != before
+        assert b"<xmp:Rating>5</xmp:Rating>" in target.read_bytes()
         if change == "external-after-cancel":
             target.write_bytes(target.read_bytes() + b"\n<!-- user edit after cancellation -->")
             edited = True
@@ -469,16 +472,20 @@ def test_xmp_refresh_with_real_writer(
     relative = str(target.relative_to(tmp_path / "data"))
     state = json.loads(manifest_path(tmp_path).read_text())
     fingerprint = (restored.files if interrupted else state["files"])["removed"][relative]
-    if edited or change == "write-error":
+    if change == "version":
+        assert target.read_bytes() == before
+        assert target.stat().st_mtime_ns == original_mtime
+        assert fingerprint == original_record
+    elif edited or change == "write-error":
         assert target.read_bytes() == edit
         assert fingerprint == original_record
     else:
         assert target.read_bytes() != before
         assert fingerprint == file_record(target) != original_record
     if change == "short-listing":
-        removed._asset_record["fields"]["isFavorite"] = {"value": 1}
+        removed._asset_record["fields"]["isFavorite"] = {"value": 0}
         assert run(tmp_path, library(kept, removed), extra) == 0
-        assert b"<xmp:Rating>5</xmp:Rating>" in target.read_bytes()
+        assert target.read_bytes() == before
         assert json.loads(manifest_path(tmp_path).read_text())["files"]["removed"][
             relative
         ] == file_record(target)

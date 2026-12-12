@@ -914,6 +914,9 @@ code 2 without doing anything. The rejected combinations are listed with each op
 `--xmp-sidecar`
 
 :   Exports additional data as XMP sidecar files (default: don't export).
+    When only the icloudpd version or commit changes, existing icloudpd sidecars
+    keep their original contents and modification times. A metadata update writes
+    the current version and commit into the sidecar.
 
     ```{versionadded} 1.25.0
     ```

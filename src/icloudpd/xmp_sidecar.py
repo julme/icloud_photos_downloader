@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import json
 import logging
-import os
 import plistlib
 import zlib
 from datetime import datetime, timedelta, timezone
@@ -45,23 +44,26 @@ def generate_xmp_file(
     write_content: Callable[[bytes], None] | None = None,
 ) -> bytes | None:
     """Return the exact bytes written, or None when the sidecar was left alone."""
-    sidecar_path: str = download_path + ".xmp"
-    can_write_file: bool = True
-    if os.path.exists(sidecar_path) and os.path.getsize(sidecar_path) != 0:
-        can_write_file = False
+    sidecar_path = Path(download_path + ".xmp")
+    try:
+        existing = sidecar_path.read_bytes()
+    except FileNotFoundError:
+        existing = b""
+    except OSError as error:
+        logger.warning("Could not read XMP sidecar %s: %s", sidecar_path, error)
+        return None
+
+    previous_toolkit = None
+    if existing:
         try:
-            root = ElementTree.parse(sidecar_path).getroot()
-            xmptk_value = root.attrib.get("{adobe:ns:meta/}xmptk")
-            from foundation.string_utils import startswith
-
-            starts_with_icloudpd = startswith("icloudpd")
-
-            if not xmptk_value or not starts_with_icloudpd(xmptk_value):
-                logger.info(f"Not overwriting XMP file {sidecar_path} created by {xmptk_value}")
-            else:
-                can_write_file = True
-        except ElementTree.ParseError as e:
-            logger.info(f"Not overwriting XMP file {sidecar_path} due to parser error: {e}")
+            root = ElementTree.fromstring(existing)
+        except (ElementTree.ParseError, LookupError, ValueError) as error:
+            logger.info("Not overwriting XMP file %s due to parser error: %s", sidecar_path, error)
+            return None
+        previous_toolkit = root.get("{adobe:ns:meta/}xmptk")
+        if not previous_toolkit or previous_toolkit.partition(" ")[0] != "icloudpd":
+            logger.info("Not overwriting XMP file %s created by %s", sidecar_path, previous_toolkit)
+            return None
 
     # decode asset record fields
     # for k in asset_record['fields']:
@@ -75,28 +77,34 @@ def generate_xmp_file(
     #                 asset_record["fields"][k]['decoded'] = base64.b64decode(asset_record['fields'][k]['value']).decode("utf-8")
     # json.dump(asset_record["fields"],         open(download_path + ".ar.json", "w"),         indent=4,        default=str,        sort_keys=True)
 
-    if can_write_file:
-        # a sidecar is extra metadata: failing to write one must not stop the download run
-        try:
-            xmp_metadata: XMPMetadata = build_metadata(asset_record)
-            if version_size == AssetVersionSize.ADJUSTED:
-                # the orientation is read from the edit data, and the adjusted file is already
-                # rendered upright: repeating it makes viewers rotate the photo a second time
-                xmp_metadata = xmp_metadata._replace(Orientation=None)
-            xml_doc: ElementTree.Element = generate_xml(xmp_metadata)
-            if not dry_run:
-                # Write the XML to the file
-                content: bytes = ElementTree.tostring(
-                    xml_doc, encoding="utf-8", xml_declaration=True
-                )
-                if write_content is None:
-                    Path(sidecar_path).write_bytes(content)
-                else:
-                    write_content(content)
-                return content
-        except Exception as e:
-            logger.warning(f"Could not write XMP sidecar {sidecar_path}: {e}")
-    return None
+    # A sidecar is extra metadata. A failure must not stop the download run.
+    try:
+        xmp_metadata = build_metadata(asset_record)
+        if version_size == AssetVersionSize.ADJUSTED:
+            # The orientation is read from the edit data, and the adjusted file is already
+            # rendered upright: repeating it makes viewers rotate the photo a second time.
+            xmp_metadata = xmp_metadata._replace(Orientation=None)
+        xml_doc = generate_xml(xmp_metadata)
+        if dry_run:
+            return None
+
+        # Compare using the previous writer's signature. Only a real update
+        # should change the file's timestamp or its auto-delete fingerprint.
+        if previous_toolkit:
+            xml_doc.set("x:xmptk", previous_toolkit)
+            if ElementTree.tostring(xml_doc, encoding="utf-8", xml_declaration=True) == existing:
+                return None
+            xml_doc.set("x:xmptk", xmp_metadata.XMPToolkit)
+
+        content: bytes = ElementTree.tostring(xml_doc, encoding="utf-8", xml_declaration=True)
+        if write_content is None:
+            sidecar_path.write_bytes(content)
+        else:
+            write_content(content)
+        return content
+    except Exception as error:
+        logger.warning("Could not write XMP sidecar %s: %s", sidecar_path, error)
+        return None
 
 
 T = TypeVar("T")

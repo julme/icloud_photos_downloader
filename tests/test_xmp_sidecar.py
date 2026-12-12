@@ -4,6 +4,7 @@ import os
 import tempfile
 import zlib
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Dict
 from unittest import TestCase, mock
 from xml.etree import ElementTree
@@ -305,6 +306,77 @@ class UndecodableXMPFields(TestCase):
             self.assertFalse(os.path.exists(download_path + ".xmp"))
         self.assertIn("Could not write XMP sidecar", logs.output[0])
         self.assertIn("unexpected", logs.output[0])
+
+
+class SidecarRefresh(TestCase):
+    def test_generator_change_preserves_file_until_metadata_changes(self) -> None:
+        logger = logging.getLogger(__name__)
+        asset = {"fields": {"isFavorite": {"value": 1, "type": "INT64"}}}
+        with tempfile.TemporaryDirectory() as directory:
+            photo = os.path.join(directory, "photo.HEIC")
+            sidecar = Path(photo + ".xmp")
+            args = (logger, photo, asset, False, AssetVersionSize.ORIGINAL)
+            before = generate_xmp_file(*args)
+            self.assertEqual(sidecar.read_bytes(), before)
+            os.utime(sidecar, (1_500_000_000, 1_500_000_000))
+            mtime = sidecar.stat().st_mtime_ns
+            self.assertIsNone(generate_xmp_file(*args))
+            upgraded = version_info._replace(commit_sha="newbuild")
+            with mock.patch("icloudpd.xmp_sidecar.version_info", upgraded):
+                self.assertIsNone(generate_xmp_file(*args))
+                writer = mock.Mock()
+                self.assertIsNone(generate_xmp_file(*args, write_content=writer))
+                writer.assert_not_called()
+                self.assertEqual(sidecar.read_bytes(), before)
+                self.assertEqual(sidecar.stat().st_mtime_ns, mtime)
+
+                asset["fields"]["isFavorite"]["value"] = 0
+                self.assertIsNone(
+                    generate_xmp_file(logger, photo, asset, True, AssetVersionSize.ORIGINAL)
+                )
+                self.assertEqual(sidecar.read_bytes(), before)
+                updated = generate_xmp_file(*args)
+                self.assertEqual(sidecar.read_bytes(), updated)
+                root = ElementTree.parse(sidecar).getroot()
+                self.assertEqual(
+                    root.get("{adobe:ns:meta/}xmptk"), f"icloudpd {upgraded.version}+newbuild"
+                )
+                self.assertIsNone(root.find(".//{http://ns.adobe.com/xap/1.0/}Rating"))
+
+    def test_read_failure_never_invokes_writer(self) -> None:
+        logger = logging.getLogger(__name__)
+        writer = mock.Mock()
+        with (
+            mock.patch.object(Path, "read_bytes", side_effect=PermissionError),
+            self.assertLogs(logger, level="WARNING"),
+        ):
+            result = generate_xmp_file(
+                logger, "photo.HEIC", {"fields": {}}, False, AssetVersionSize.ORIGINAL, writer
+            )
+        self.assertIsNone(result)
+        writer.assert_not_called()
+
+    def test_foreign_and_malformed_sidecars_are_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            photo = os.path.join(directory, "photo.HEIC")
+            sidecar = Path(photo + ".xmp")
+            for content in (
+                b'<x:xml_doc xmlns:x="adobe:ns:meta/" x:xmptk="other editor"/>',
+                b'<x:xml_doc xmlns:x="adobe:ns:meta/" x:xmptk="icloudpd-editor"/>',
+                b'<?xml version="1.0" encoding="unknown-encoding"?><doc/>',
+                b"<broken",
+            ):
+                with self.subTest(content=content):
+                    sidecar.write_bytes(content)
+                    result = generate_xmp_file(
+                        logging.getLogger(__name__),
+                        photo,
+                        {"fields": {}},
+                        False,
+                        AssetVersionSize.ORIGINAL,
+                    )
+                    self.assertIsNone(result)
+                    self.assertEqual(sidecar.read_bytes(), content)
 
 
 class AdjustedOrientation(TestCase):
