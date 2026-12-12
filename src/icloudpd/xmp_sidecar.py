@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import plistlib
@@ -42,15 +43,43 @@ def generate_xmp_file(
     dry_run: bool,
     version_size: AssetVersionSize,
     write_content: Callable[[bytes], None] | None = None,
+    *,
+    report: Callable[..., None] | None = None,
+    expected_sha256: str | None = None,
 ) -> bytes | None:
     """Return the exact bytes written, or None when the sidecar was left alone."""
     sidecar_path = Path(download_path + ".xmp")
+    existing: bytes | None = None
+
+    def notify(kind: str, content: bytes | None = None, reason: str | None = None) -> None:
+        if report is None:
+            return
+        fields: dict[str, Any] = {}
+        if reason:
+            fields["reason"] = reason
+        if existing is not None:
+            fields["before_size"] = len(existing)
+            fields["before_sha256"] = hashlib.sha256(existing).hexdigest()
+        if content is not None:
+            fields["size"] = len(content)
+            fields["sha256"] = hashlib.sha256(content).hexdigest()
+        report(kind, **fields)
+
     try:
         existing = sidecar_path.read_bytes()
     except FileNotFoundError:
-        existing = b""
+        pass
     except OSError as error:
         logger.warning("Could not read XMP sidecar %s: %s", sidecar_path, error)
+        notify("xmp_preserved", reason="read_error")
+        return None
+
+    if (
+        dry_run
+        and expected_sha256 is not None
+        and (existing is None or hashlib.sha256(existing).hexdigest() != expected_sha256)
+    ):
+        notify("xmp_preserved", reason="manifest_mismatch")
         return None
 
     previous_toolkit = None
@@ -59,10 +88,12 @@ def generate_xmp_file(
             root = ElementTree.fromstring(existing)
         except (ElementTree.ParseError, LookupError, ValueError) as error:
             logger.info("Not overwriting XMP file %s due to parser error: %s", sidecar_path, error)
+            notify("xmp_preserved", reason="invalid_xml")
             return None
         previous_toolkit = root.get("{adobe:ns:meta/}xmptk")
         if not previous_toolkit or previous_toolkit.partition(" ")[0] != "icloudpd":
             logger.info("Not overwriting XMP file %s created by %s", sidecar_path, previous_toolkit)
+            notify("xmp_preserved", reason="external_writer")
             return None
 
     # decode asset record fields
@@ -78,6 +109,7 @@ def generate_xmp_file(
     # json.dump(asset_record["fields"],         open(download_path + ".ar.json", "w"),         indent=4,        default=str,        sort_keys=True)
 
     # A sidecar is extra metadata. A failure must not stop the download run.
+    failure = "metadata_error"
     try:
         xmp_metadata = build_metadata(asset_record)
         if version_size == AssetVersionSize.ADJUSTED:
@@ -85,7 +117,7 @@ def generate_xmp_file(
             # rendered upright: repeating it makes viewers rotate the photo a second time.
             xmp_metadata = xmp_metadata._replace(Orientation=None)
         xml_doc = generate_xml(xmp_metadata)
-        if dry_run:
+        if dry_run and report is None:
             return None
 
         # Compare using the previous writer's signature. Only a real update
@@ -97,14 +129,18 @@ def generate_xmp_file(
             xml_doc.set("x:xmptk", xmp_metadata.XMPToolkit)
 
         content: bytes = ElementTree.tostring(xml_doc, encoding="utf-8", xml_declaration=True)
-        if write_content is None:
-            sidecar_path.write_bytes(content)
-        else:
-            write_content(content)
-        return content
+        if not dry_run:
+            failure = "write_error"
+            if write_content is None:
+                sidecar_path.write_bytes(content)
+            else:
+                write_content(content)
     except Exception as error:
         logger.warning("Could not write XMP sidecar %s: %s", sidecar_path, error)
+        notify("xmp_failed", reason=failure)
         return None
+    notify("xmp_created" if existing is None else "xmp_modified", content)
+    return None if dry_run else content
 
 
 T = TypeVar("T")

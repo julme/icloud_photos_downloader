@@ -7,6 +7,7 @@ from typing import Callable
 
 from icloudpd.autodelete_manifest import AutoDeleteManifest
 from icloudpd.quarantine import QuarantineError, quarantine_file
+from icloudpd.sync_events import emit, observing
 from pyicloud_ipd.services.photos import PhotoLibrary
 
 
@@ -19,6 +20,19 @@ def delete_file(logger: logging.Logger, path: str) -> bool:
 def delete_file_dry_run(logger: logging.Logger, path: str) -> bool:
     logger.info("[DRY RUN] Would delete %s", path)
     return True
+
+
+def _skip_reason(manifest: AutoDeleteManifest, asset_id: str) -> str:
+    """Explain a rejected candidate without repeating filesystem checks."""
+    if asset_id in manifest.active_ids:
+        return "active"
+    if not manifest.files.get(asset_id):
+        return "untracked"
+    if manifest.previous_active_ids and asset_id in manifest.previous_active_ids:
+        return "first_absence"
+    if asset_id in manifest.protected_ids:
+        return "protected"
+    return "shared"
 
 
 def autodelete_photos(
@@ -50,12 +64,19 @@ def autodelete_photos(
         raise ValueError("incomplete or changing Recently Deleted listing")
     if cancelled is not None and cancelled():
         raise ValueError("auto-delete was cancelled")
+    if observing():
+        for media in recently_deleted:
+            emit("trash_member", asset_id=media.id, record_id=media._asset_record["recordName"])
     manifest.invalidate_ownership()
     manifest.reconcile_missing()
     plan: dict[str, list[str]] = {}
     for asset_id in dict.fromkeys(media.id for media in recently_deleted):
         paths = manifest.paths_for_deleted(asset_id)
         if not paths:
+            if observing():
+                emit(
+                    "quarantine_skipped", asset_id=asset_id, reason=_skip_reason(manifest, asset_id)
+                )
             logger.info("Skipping Recently Deleted asset %s: not safely eligible", asset_id)
             continue
         try:
@@ -64,11 +85,13 @@ def autodelete_photos(
                 (path for path in ordered_paths if not manifest.matches_file(asset_id, path)), None
             )
             if failed_path is not None:
+                emit("quarantine_skipped", asset_id=asset_id, reason="changed_or_missing")
                 logger.warning(
                     "Keeping asset %s: changed or missing file %s", asset_id, failed_path
                 )
                 continue
         except (OSError, ValueError):
+            emit("quarantine_skipped", asset_id=asset_id, reason="verification_failed")
             logger.exception("Could not verify manifest files for %s", asset_id)
             continue
         plan[asset_id] = ordered_paths
@@ -91,6 +114,7 @@ def autodelete_photos(
                 if path not in manifest.paths_for_deleted(asset_id) or not manifest.matches_file(
                     asset_id, path
                 ):
+                    emit("quarantine_skipped", asset_id=asset_id, reason="eligibility_changed")
                     raise ValueError("manifest path is no longer safely eligible")
                 if quarantine is not None:
                     try:
@@ -100,8 +124,20 @@ def autodelete_photos(
                         )
                     except (OSError, ValueError) as error:
                         raise QuarantineError(f"{path}: {error}") from error
-                elif not (delete_file_dry_run if dry_run else delete_file)(logger, path):
-                    break
+                else:
+                    record = manifest.quarantine_entry(asset_id, path)[1] if observing() else None
+                    if not (delete_file_dry_run if dry_run else delete_file)(logger, path):
+                        break
+                    if record is not None:
+                        emit(
+                            "purged",
+                            asset_id=asset_id,
+                            path=path,
+                            planned=dry_run,
+                            reused=False,
+                            collision=False,
+                            **record,
+                        )
                 if not dry_run:
                     manifest.record_deleted_path(asset_id, path)
             except (OSError, ValueError):

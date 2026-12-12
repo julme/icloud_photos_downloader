@@ -13,6 +13,7 @@
 - fix: when two Live Photos have the same name without an extension in iCloud, the video of the second one is now saved too, with its size in the name; it used to be skipped as already downloaded, so `--delete-after-download` and `--keep-icloud-recent-days` could delete it from iCloud without a local copy. With a dot in a folder name (`my.photos`), it was saved in a new folder next to it (`my-123.photos`); videos already saved there stay there
 - feat: keep files eligible for local auto-delete in a separate directory with `--auto-delete-directory`
 - fix: preserve XMP sidecars and their modification times when only the icloudpd version or commit changes
+- feat: expose optional structured notifications for mirror inventories, downloads, XMP updates and quarantine operations to Python callers
 
 ## 1.36.0 (2026-12-09)
 

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import BinaryIO, Iterable
 
 from icloudpd.prune import FileRecord, file_record, lock_file
+from icloudpd.sync_events import emit, observing
 
 
 class AutoDeleteLockError(OSError):
@@ -56,6 +57,7 @@ class AutoDeleteManifest:
         self.absent_since: dict[str, int] = {}
         self.protected_ids: set[str] = set()
         self.pending_deletions: set[str] = set()
+        self._pending_expirations: dict[str, int] = {}
         self._locks = ExitStack()
         self._path_owners: dict[str, str | None] | None = None
         self._file_owners: dict[tuple[int, int], str | None] | None = None
@@ -406,13 +408,14 @@ class AutoDeleteManifest:
             asset_id: self.absent_since.get(asset_id, next_generation)
             for asset_id in self.files.keys() - self.active_ids
         }
-        self._retire(
-            {
-                asset_id
-                for asset_id, since in self.absent_since.items()
-                if next_generation - since + 1 >= self.retention_generations
-            }
-        )
+        expired = {
+            asset_id
+            for asset_id, since in self.absent_since.items()
+            if next_generation - since + 1 >= self.retention_generations
+        }
+        self._retire(expired)
+        if observing():
+            self._pending_expirations.update(dict.fromkeys(expired, next_generation))
         self.previous_active_ids = set(self.active_ids)
         self.generation = next_generation
 
@@ -424,6 +427,15 @@ class AutoDeleteManifest:
         for asset_id in self.files.keys() - self.active_ids:
             paths = self.files[asset_id]
             missing = {relative for relative in paths if self._file_identity(relative) is None}
+            if missing and observing():
+                for relative in sorted(missing):
+                    emit(
+                        "missing",
+                        asset_id=asset_id,
+                        path=str(self.root / relative),
+                        pending=asset_id in self.pending_deletions,
+                        **paths[relative],
+                    )
             if len(missing) == len(paths):
                 gone.add(asset_id)
             elif asset_id in self.pending_deletions and missing:
@@ -531,3 +543,7 @@ class AutoDeleteManifest:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+        # Report expired tracking records only once the manifest save has completed.
+        for asset_id, generation in self._pending_expirations.items():
+            emit("tracking_expired", asset_id=asset_id, generation=generation)
+        self._pending_expirations.clear()

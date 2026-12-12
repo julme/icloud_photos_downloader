@@ -1003,3 +1003,23 @@ code 2 without doing anything. The rejected combinations are listed with each op
 
     ```{deprecated} 1.7.0
     ```
+
+## Observing a mirror run from Python
+
+A Python caller can use `with icloudpd.sync_events.observe(callback):` around
+a single invocation. The callback receives an event name and a dictionary in
+the calling context. It should handle storage errors and mark its report
+incomplete. The default CLI installs no observer and creates no history files.
+
+Use `scan_started` and `album_listed` for context. Compare `item_seen` and
+`media_seen` observations only across complete listings of the same scope.
+A record ID identifies an Apple library entry. Multiple entries may reference
+the same original (asset ID), and each original can have several files.
+`inventory_completed` follows a successful complete auto-delete check and,
+for a writable run, the manifest save. An absence alone does not establish
+a deletion. `tracking_expired` only retires a manifest entry.
+
+Keep `planned` operations separate from real downloads, XMP writes and
+quarantine transfers. A `purged` event represents direct local auto-delete.
+A verified transfer to the quarantine is reported as `quarantined`. Protect
+the results as private information. They contain file paths and identifiers.

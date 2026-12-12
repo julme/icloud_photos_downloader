@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from icloudpd.prune import FileRecord, file_record
+from icloudpd.sync_events import emit, observing
 
 
 class QuarantineError(RuntimeError):
@@ -85,6 +86,7 @@ def quarantine_file(
         try:
             mode = candidate.lstat().st_mode
         except FileNotFoundError:
+            reused = False
             if not dry_run:
                 # Persist new parent entries before dropping the only source name.
                 missing = []
@@ -103,26 +105,39 @@ def quarantine_file(
                         raise ValueError(f"Unsafe quarantine destination: {candidate}") from None
                     if file_record(candidate) != expected:
                         continue
+                    reused = True
         else:
+            reused = True
             if not stat.S_ISREG(mode):
                 raise ValueError(f"Quarantine destination is not a regular file: {candidate}")
             if file_record(candidate) != expected:
                 continue
         if dry_run:
             logger.info("[DRY RUN] Would quarantine %s at %s", source, candidate)
-            return
-        # Flush even when reusing an existing copy written by another process.
-        # Windows requires write access on the handle used to flush file buffers.
-        with candidate.open("r+b" if os.name == "nt" else "rb") as handle:
-            os.fsync(handle.fileno())
-        _sync_directory(candidate.parent)
-        if (
-            candidate.resolve() != candidate
-            or file_record(candidate) != expected
-            or source.resolve() != source
-            or file_record(source) != expected
-        ):
-            raise ValueError(f"File changed while quarantining {source}")
-        source.unlink()
-        logger.info("Quarantined %s at %s", source, candidate)
+        else:
+            # Flush even when reusing an existing copy written by another process.
+            # Windows requires write access on the handle used to flush file buffers.
+            with candidate.open("r+b" if os.name == "nt" else "rb") as handle:
+                os.fsync(handle.fileno())
+            _sync_directory(candidate.parent)
+            if (
+                candidate.resolve() != candidate
+                or file_record(candidate) != expected
+                or source.resolve() != source
+                or file_record(source) != expected
+            ):
+                raise ValueError(f"File changed while quarantining {source}")
+            source.unlink()
+            logger.info("Quarantined %s at %s", source, candidate)
+        if observing():
+            emit(
+                "quarantined",
+                asset_id=asset_id,
+                path=os.path.abspath(source),
+                destination=str(candidate),
+                planned=dry_run,
+                reused=reused,
+                collision=attempt > 0,
+                **expected,
+            )
         return

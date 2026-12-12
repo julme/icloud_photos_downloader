@@ -5,6 +5,7 @@ import copy
 import datetime
 import fnmatch
 import getpass
+import hashlib
 import itertools
 import json
 import logging
@@ -64,6 +65,7 @@ from icloudpd.quarantine import QuarantineError
 from icloudpd.server import serve_app
 from icloudpd.status import Status, StatusExchange
 from icloudpd.string_helpers import parse_timestamp_or_timedelta, truncate_middle
+from icloudpd.sync_events import emit, observing, report_item
 from icloudpd.xmp_sidecar import generate_xmp_file
 from pyicloud_ipd.asset_version import add_suffix_to_filename, calculate_version_filename
 from pyicloud_ipd.base import PyiCloudService
@@ -941,6 +943,48 @@ def download_builder(
 
     from foundation.core import compose
     from foundation.string_utils import eq, lower
+    from pyicloud_ipd.asset_version import AssetVersion
+    from pyicloud_ipd.version_size import VersionSize
+
+    track = not inspect_only and observing()
+
+    def media_event(kind: str, path: str, resource: AssetVersion, variant: VersionSize) -> None:
+        if not track:
+            return
+        if isinstance(variant, LivePhotoVersionSize):
+            media_type = "live_video"
+        else:
+            media_type = "video" if photo.item_type == AssetItemType.MOVIE else "photo"
+        emit(
+            kind,
+            asset_id=photo.id,
+            record_id=photo._asset_record.get("recordName"),
+            path=os.path.abspath(path),
+            media_type=media_type,
+            variant=variant.value,
+            size=resource.size,
+            checksum=resource.checksum or None,
+            planned=dry_run,
+        )
+
+    def fetch_media(path: str, resource: AssetVersion, variant: VersionSize) -> bool:
+        try:
+            success = download.download_media(
+                logger,
+                dry_run,
+                icloud,
+                photo,
+                path,
+                resource,
+                variant,
+                filename_builder,
+                temp_suffix,
+            )
+        except Exception:
+            media_event("download_failed", path, resource, variant)
+            raise
+        media_event("downloaded" if success else "download_failed", path, resource, variant)
+        return success
 
     is_none_folder = compose(eq("none"), lower)
 
@@ -1096,6 +1140,7 @@ def download_builder(
             original_download_path if file_exists and original_download_path else download_path
         )
 
+        media_event("media_seen", expected_paths[-1], version, download_size)
         if not file_exists and not inspect_only:
             found_missing = True
             counter.reset()
@@ -1108,17 +1153,7 @@ def download_builder(
                 truncated_path = truncate_middle(download_path, 96)
                 logger.debug("Downloading %s...", truncated_path)
 
-                download_result = download.download_media(
-                    logger,
-                    dry_run,
-                    icloud,
-                    photo,
-                    download_path,
-                    version,
-                    download_size,
-                    filename_builder,
-                    temp_suffix,
-                )
+                download_result = fetch_media(download_path, version, download_size)
                 downloaded_any = downloaded_any or download_result
                 present = present and download_result
 
@@ -1164,18 +1199,46 @@ def download_builder(
                     dry_run,
                     download_size,
                 )
+                report_xmp = None
+                if track:
+                    report_xmp = partial(
+                        emit,
+                        asset_id=photo.id,
+                        record_id=photo._asset_record.get("recordName"),
+                        path=os.path.abspath(sidecar_path),
+                        media_type="xmp",
+                        planned=dry_run,
+                    )
+                    write_sidecar = partial(write_sidecar, report=report_xmp)
                 if auto_delete_manifest is not None and not dry_run:
                     try:
                         if not auto_delete_manifest.rewrite_sidecar(
                             photo.id, sidecar_path, write_sidecar
                         ):
                             logger.info("Keeping locally modified XMP sidecar %s", sidecar_path)
+                            if report_xmp:
+                                report_xmp("xmp_preserved", reason="manifest_mismatch")
                     except (OSError, ValueError) as error:
                         logger.warning("Could not verify XMP sidecar %s: %s", sidecar_path, error)
-                elif not auto_delete_requested or not sidecar_existed or dry_run:
+                        if report_xmp:
+                            report_xmp("xmp_failed", reason="verification_error")
+                elif (
+                    report_xmp and dry_run and auto_delete_manifest is not None and sidecar_existed
+                ):
+                    # Preview the ownership check using bytes already read by the sidecar writer.
+                    try:
+                        key = auto_delete_manifest._relative(sidecar_path)
+                        expected = auto_delete_manifest.files.get(photo.id, {}).get(key)
+                    except (OSError, ValueError):
+                        report_xmp("xmp_failed", reason="verification_error")
+                    else:
+                        write_sidecar(expected_sha256=expected["sha256"] if expected else None)
+                elif not auto_delete_requested or not sidecar_existed or (dry_run and not track):
                     # A filtered run can still create sidecars. Rewriting an
                     # existing one requires its recorded fingerprint.
                     write_sidecar()
+                elif report_xmp:
+                    report_xmp("xmp_preserved", reason="unverified")
                 if not dry_run and not sidecar_existed and os.path.isfile(sidecar_path):
                     created_paths.append(sidecar_path)
 
@@ -1233,6 +1296,7 @@ def download_builder(
                         lp_download_path = add_size_suffix(lp_download_path, lp_photo_size)
                         logger.debug("%s deduplicated", truncate_middle(lp_download_path, 96))
                         lp_file_exists = os.path.isfile(lp_download_path)
+                media_event("media_seen", lp_download_path, version, lp_size)
                 if lp_file_exists:
                     found_existing = True
                 else:
@@ -1251,22 +1315,13 @@ def download_builder(
                     if lp_file_exists:
                         found_existing = True
                         logger.debug("%s already exists", truncate_middle(lp_download_path, 96))
+                media_event("media_seen", lp_download_path, version, lp_size)
                 if not lp_file_exists and not inspect_only:
                     found_missing = True
                     counter.reset()
                     truncated_path = truncate_middle(lp_download_path, 96)
                     logger.debug("Downloading %s...", truncated_path)
-                    download_result = download.download_media(
-                        logger,
-                        dry_run,
-                        icloud,
-                        photo,
-                        lp_download_path,
-                        version,
-                        lp_size,
-                        filename_builder,
-                        temp_suffix,
-                    )
+                    download_result = fetch_media(lp_download_path, version, lp_size)
                     downloaded_any = downloaded_any or download_result
                     present = present and download_result
                     if download_result:
@@ -1873,6 +1928,16 @@ def core_single_run(
                     )
                     auto_delete_complete = True
                     auto_delete_seen: dict[str, str] = {}
+                    if observing():
+                        scope_key = download_scope(global_config, user_config, library_object)
+                        emit(
+                            "scan_started",
+                            scope=hashlib.sha256(scope_key.encode()).hexdigest(),
+                            generation=auto_delete_manifest.generation
+                            if auto_delete_manifest
+                            else None,
+                            planned=user_config.dry_run,
+                        )
 
                     if user_config.prune_orphans:
                         if library_object.library_type != "shared":
@@ -2025,6 +2090,8 @@ def core_single_run(
                                 # item = next(photos_iterator)
                                 should_delete = False
 
+                                if observing() and auto_delete_manifest is None:
+                                    report_item(item)
                                 passer_result = passer(item)
                                 download_result = (
                                     download_photo(consecutive_files_found, item)
@@ -2200,6 +2267,15 @@ def core_single_run(
                         listed_everything = (
                             user_config.recent is None and user_config.until_found is None
                         )
+                        if observing():
+                            emit(
+                                "album_listed",
+                                expected=album_size,
+                                listed=photos_counter,
+                                complete=listed_everything
+                                and photos_counter == album_size
+                                and not status_exchange.get_progress().cancel,
+                            )
                         if status_exchange.get_progress().cancel:
                             auto_delete_complete = False
                             prune_complete = False
@@ -2356,12 +2432,20 @@ def core_single_run(
                                 # Verify a fresh full listing, including hidden/shared originals,
                                 # before treating any ID as absent or touching local files.
                                 active_ids = library_photo_ids(
-                                    library_object, expected_visible=auto_delete_seen
+                                    library_object,
+                                    inspect=report_item if observing() else None,
+                                    expected_visible=auto_delete_seen,
                                 )
                                 if status_exchange.get_progress().cancel:
                                     raise ValueError("auto-delete was cancelled")
                                 auto_delete_manifest.active_ids = active_ids
                                 auto_delete_manifest.validate_generation()
+                                previous_ids = auto_delete_manifest.previous_active_ids
+                                returning = (
+                                    sorted(active_ids & auto_delete_manifest.absent_since.keys())
+                                    if observing()
+                                    else []
+                                )
                                 autodelete_photos(
                                     logger,
                                     user_config.dry_run,
@@ -2373,6 +2457,19 @@ def core_single_run(
                                 if not user_config.dry_run:
                                     auto_delete_manifest.commit_generation()
                                     auto_delete_manifest.save()
+                                if observing():
+                                    emit(
+                                        "inventory_completed",
+                                        generation=auto_delete_manifest.generation,
+                                        planned=user_config.dry_run,
+                                        active=len(active_ids),
+                                        tracked=len(auto_delete_manifest.files),
+                                        pending=len(auto_delete_manifest.pending_deletions),
+                                        baseline=previous_ids is None,
+                                        added=sorted(active_ids - (previous_ids or active_ids)),
+                                        absent=sorted((previous_ids or set()) - active_ids),
+                                        returning=returning,
+                                    )
                             except QuarantineError as error:
                                 logger.error("Could not quarantine file: %s", error)
                                 return 1
