@@ -64,6 +64,7 @@ class _DefaultConfig:
     exclude_filenames: Sequence[str] = ()
     temp_suffix: str = ".part"
     xmp_sidecar_only: bool = False
+    xmp_asset_hardlinks: bool = False
     ignore_indexing_state: bool = False
 
 
@@ -89,3 +90,34 @@ class GlobalConfig:
     mfa_auto_push: bool = True
     webui_host: str = "0.0.0.0"
     webui_api: bool = False
+
+
+def hardlink_error(global_config: GlobalConfig, configs: Sequence[UserConfig]) -> str | None:
+    for user in configs:
+        if not user.xmp_asset_hardlinks:
+            continue
+        # A partial listing can assign the ordinary filename to the wrong record.
+        # A complete, separate Recently Deleted export has its own set of names.
+        trash_export = tuple(user.albums) == ("Recently Deleted",) and not user.auto_delete
+        for flag, incompatible in (
+            ("--xmp-sidecar-only", user.xmp_sidecar_only),
+            ("--only-print-filenames", global_config.only_print_filenames),
+            ("--set-exif-datetime", user.set_exif_datetime),
+            ("--delete-list", user.delete_list is not None),
+            ("--prune-orphans", user.prune_orphans),
+            ("--delete-after-download", user.delete_after_download),
+            ("--keep-icloud-recent-days", user.keep_icloud_recent_days is not None),
+            ("--album", bool(user.albums) and not trash_export),
+            ("--recent", user.recent is not None),
+            ("--until-found", user.until_found is not None),
+            ("--skip-photos", user.skip_photos),
+            ("--skip-videos", user.skip_videos),
+            ("--skip-screenshots", user.skip_screenshots),
+            ("--skip-created-before", user.skip_created_before is not None),
+            ("--skip-created-after", user.skip_created_after is not None),
+            ("--exclude-filename", bool(user.exclude_filenames)),
+            ("--ignore-indexing-state", user.ignore_indexing_state),
+        ):
+            if incompatible:
+                return f"--xmp-asset-hardlinks cannot be combined with {flag}"
+    return None

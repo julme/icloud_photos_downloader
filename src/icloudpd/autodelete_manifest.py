@@ -382,6 +382,22 @@ class AutoDeleteManifest:
         )
         return path.relative_to(root), self.files[asset_id][key]
 
+    def expected_digest(self, asset_id: str, path: str) -> str | None:
+        """Return the recorded fingerprint without trusting current file contents."""
+        expected = self.files.get(asset_id, {}).get(self._relative(path))
+        return expected["sha256"] if expected else None
+
+    def remember_sidecar(self, asset_id: str, path: str, content: bytes) -> None:
+        """Recover an exact, unchanged writer output after an interrupted first save."""
+        records = self.files.setdefault(asset_id, {})
+        relative = self._relative(path)
+        if relative not in records:
+            records[relative] = {
+                "size": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+            }
+            self.invalidate_ownership()
+
     def matches_file(self, asset_id: str, path: str) -> bool:
         relative = self._relative(path)
         candidate = self._local_path(relative)

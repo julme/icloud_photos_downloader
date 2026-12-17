@@ -52,7 +52,7 @@ from icloudpd.activity import activity_log
 from icloudpd.authentication import authenticator
 from icloudpd.autodelete import autodelete_photos
 from icloudpd.autodelete_manifest import AutoDeleteLockError, AutoDeleteManifest
-from icloudpd.config import GlobalConfig, UserConfig
+from icloudpd.config import GlobalConfig, UserConfig, hardlink_error
 from icloudpd.counter import Counter
 from icloudpd.email_notifications import send_2sa_notification
 from icloudpd.filename_policies import build_filename_with_policies, create_filename_builder
@@ -66,6 +66,7 @@ from icloudpd.server import serve_app
 from icloudpd.status import Status, StatusExchange
 from icloudpd.string_helpers import parse_timestamp_or_timedelta, truncate_middle
 from icloudpd.sync_events import emit, observing, report_item
+from icloudpd.xmp_hardlinks import AssetHardlinks
 from icloudpd.xmp_sidecar import generate_xmp_file
 from pyicloud_ipd.asset_version import add_suffix_to_filename, calculate_version_filename
 from pyicloud_ipd.base import PyiCloudService
@@ -457,6 +458,11 @@ def _process_all_users_once(
     shared_status_exchange: StatusExchange,
 ) -> int:
     """Process all user configs once (used by both single run and watch mode)"""
+
+    # Programmatic callers can supply configs directly without going through cli().
+    if error := hardlink_error(global_config, user_configs):
+        logger.error("%s", error)
+        return 2
 
     # Set global config and all user configs to status exchange once, before processing
     shared_status_exchange.set_global_config(global_config)
@@ -901,6 +907,7 @@ class Downloader(typing.Protocol):
         /,
         *,
         auto_delete_manifest: AutoDeleteManifest | None = None,
+        hardlinks: AssetHardlinks | None = None,
     ) -> DownloadResult: ...
 
 
@@ -932,6 +939,7 @@ def download_builder(
     video_directory: str | None = None,
     auto_delete_manifest: AutoDeleteManifest | None = None,
     auto_delete_requested: bool = False,
+    hardlinks: AssetHardlinks | None = None,
 ) -> DownloadResult:
     """Download files, or inspect their selected paths without writing or fetching media."""
 
@@ -949,7 +957,8 @@ def download_builder(
     track = not inspect_only and observing()
 
     def media_event(kind: str, path: str, resource: AssetVersion, variant: VersionSize) -> None:
-        if not track:
+        if not track or (hardlinks is not None and kind == "media_seen"):
+            # Hard links report the final path for each record after the full listing.
             return
         if isinstance(variant, LivePhotoVersionSize):
             media_type = "live_video"
@@ -1141,7 +1150,11 @@ def download_builder(
         )
 
         media_event("media_seen", expected_paths[-1], version, download_size)
-        if not file_exists and not inspect_only:
+        if (
+            not file_exists
+            and not inspect_only
+            and not (dry_run and hardlinks is not None and hardlinks.planned(download_path))
+        ):
             found_missing = True
             counter.reset()
             if xmp_sidecar_only:
@@ -1184,7 +1197,17 @@ def download_builder(
                         created_paths.append(download_path)
                         activity_log.record_download(download_path)
 
-        if xmp_sidecar and not only_print_filenames:
+        if hardlinks is not None and not inspect_only and not only_print_filenames:
+            hardlinks.add(
+                expected_paths[-1],
+                base_target_dir,
+                photo,
+                version,
+                download_size,
+                download_path in created_paths,
+                icloud,
+            )
+        elif xmp_sidecar and not only_print_filenames:
             expected_paths.append(download_path + ".xmp")
             if not inspect_only:
                 if xmp_sidecar_only and not dry_run:
@@ -1227,12 +1250,11 @@ def download_builder(
                 ):
                     # Preview the ownership check using bytes already read by the sidecar writer.
                     try:
-                        key = auto_delete_manifest._relative(sidecar_path)
-                        expected = auto_delete_manifest.files.get(photo.id, {}).get(key)
+                        expected = auto_delete_manifest.expected_digest(photo.id, sidecar_path)
                     except (OSError, ValueError):
                         report_xmp("xmp_failed", reason="verification_error")
                     else:
-                        write_sidecar(expected_sha256=expected["sha256"] if expected else None)
+                        write_sidecar(expected_sha256=expected)
                 elif not auto_delete_requested or not sidecar_existed or (dry_run and not track):
                     # A filtered run can still create sidecars. Rewriting an
                     # existing one requires its recorded fingerprint.
@@ -1316,7 +1338,13 @@ def download_builder(
                         found_existing = True
                         logger.debug("%s already exists", truncate_middle(lp_download_path, 96))
                 media_event("media_seen", lp_download_path, version, lp_size)
-                if not lp_file_exists and not inspect_only:
+                if (
+                    not lp_file_exists
+                    and not inspect_only
+                    and not (
+                        dry_run and hardlinks is not None and hardlinks.planned(lp_download_path)
+                    )
+                ):
                     found_missing = True
                     counter.reset()
                     truncated_path = truncate_middle(lp_download_path, 96)
@@ -1330,6 +1358,16 @@ def download_builder(
                             created_paths.append(lp_download_path)
                             activity_log.record_download(lp_download_path)
                 expected_paths.append(lp_download_path)
+                if hardlinks is not None and not inspect_only:
+                    hardlinks.add(
+                        lp_download_path,
+                        live_photo_directory or base_target_dir,
+                        photo,
+                        version,
+                        lp_size,
+                        lp_download_path in created_paths,
+                        icloud,
+                    )
         elif any(isinstance(size, LivePhotoVersionSize) for size in photo_versions_with_policy):
             # a live photo without the requested video size: the video is not kept locally
             present = False
@@ -1926,6 +1964,17 @@ def core_single_run(
                     auto_delete_manifest = load_auto_delete_manifest(
                         logger, global_config, user_config, library_object
                     )
+                    hardlinks = None
+                    if user_config.xmp_asset_hardlinks:
+                        if auto_delete_manifest is None and (
+                            user_config.auto_delete
+                            or os.path.lexists(Path(directory) / AutoDeleteManifest.filename)
+                        ):
+                            logger.error("Cannot verify the auto-delete manifest for hard links")
+                            return 1
+                        hardlinks = AssetHardlinks(
+                            logger, user_config.dry_run, auto_delete_manifest
+                        )
                     auto_delete_complete = True
                     auto_delete_seen: dict[str, str] = {}
                     if observing():
@@ -1979,11 +2028,15 @@ def core_single_run(
 
                     logger.debug(f"Looking up all {photo_video_phrase}{album_phrase}...")
 
-                    albums: Iterable[PhotoAlbum] = (
-                        list(map_(library_object.albums.__getitem__, user_config.albums))
-                        if len(user_config.albums) > 0
-                        else [library_object.all]
-                    )
+                    albums: Iterable[PhotoAlbum]
+                    if hardlinks is not None and user_config.albums:
+                        # The only permitted album is the complete system trash.
+                        # A user-created album with the same title could shadow it.
+                        albums = [library_object.recently_deleted]
+                    elif user_config.albums:
+                        albums = list(map_(library_object.albums.__getitem__, user_config.albums))
+                    else:
+                        albums = [library_object.all]
                     album_lengths: Callable[[Iterable[PhotoAlbum]], Iterable[int]] = partial_1_1(
                         map_, len
                     )
@@ -2078,6 +2131,8 @@ def core_single_run(
                         download_photo = partial(
                             downloader, icloud, auto_delete_manifest=auto_delete_manifest
                         )
+                        if hardlinks is not None:
+                            download_photo = partial(download_photo, hardlinks=hardlinks)
 
                         for item in photos_bar:
                             try:
@@ -2098,7 +2153,9 @@ def core_single_run(
                                     if passer_result
                                     else NOT_DOWNLOADED
                                 )
-                                if auto_delete_manifest is not None and auto_delete_complete:
+                                if (
+                                    auto_delete_manifest is not None or hardlinks is not None
+                                ) and auto_delete_complete:
                                     try:
                                         record_id = item._asset_record["recordName"]
                                         asset_id = item.id
@@ -2114,15 +2171,24 @@ def core_single_run(
                                                 "invalid, duplicate or skipped iCloud asset"
                                             )
                                         auto_delete_seen[record_id] = asset_id
-                                        auto_delete_manifest.record_active(
-                                            asset_id,
-                                            [
-                                                path
-                                                for path in download_result.expected_paths
-                                                if os.path.isfile(path)
-                                            ],
-                                        )
+                                        if hardlinks is not None:
+                                            if not download_result.present:
+                                                raise ValueError("incomplete media download")
+                                        elif auto_delete_manifest is not None:
+                                            auto_delete_manifest.record_active(
+                                                asset_id,
+                                                [
+                                                    path
+                                                    for path in download_result.expected_paths
+                                                    if os.path.isfile(path)
+                                                ],
+                                            )
                                     except (OSError, ValueError, KeyError) as error:
+                                        if hardlinks is not None:
+                                            logger.error(
+                                                "Skipping hard links and XMP sidecars: %s", error
+                                            )
+                                            return 1
                                         logger.warning("Skipping auto-delete: %s", error)
                                         logger.debug("Auto-delete tracking failed", exc_info=True)
                                         auto_delete_complete = False
@@ -2369,6 +2435,13 @@ def core_single_run(
                                 logger.info(message)
                             status_exchange.get_progress().photos_last_message = message
                         status_exchange.get_progress().reset()
+
+                    if hardlinks is not None:
+                        if not auto_delete_complete or len(auto_delete_seen) != photos_count:
+                            logger.error("Skipping hard links and XMP sidecars: incomplete scan")
+                            return 1
+                        if not hardlinks.finish(lambda: status_exchange.get_progress().cancel):
+                            return 1
 
                     if prune_snapshot is not None:
                         if prune_complete:

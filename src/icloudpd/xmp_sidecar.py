@@ -39,13 +39,14 @@ class XMPMetadata(NamedTuple):
 def generate_xmp_file(
     logger: logging.Logger,
     download_path: str,
-    asset_record: dict[str, Any],
+    asset_record: dict[str, Any] | XMPMetadata,
     dry_run: bool,
     version_size: AssetVersionSize,
     write_content: Callable[[bytes], None] | None = None,
     *,
     report: Callable[..., None] | None = None,
     expected_sha256: str | None = None,
+    on_unchanged: Callable[[bytes], None] | None = None,
 ) -> bytes | None:
     """Return the exact bytes written, or None when the sidecar was left alone."""
     sidecar_path = Path(download_path + ".xmp")
@@ -111,7 +112,9 @@ def generate_xmp_file(
     # A sidecar is extra metadata. A failure must not stop the download run.
     failure = "metadata_error"
     try:
-        xmp_metadata = build_metadata(asset_record)
+        xmp_metadata = (
+            asset_record if isinstance(asset_record, XMPMetadata) else build_metadata(asset_record)
+        )
         if version_size == AssetVersionSize.ADJUSTED:
             # The orientation is read from the edit data, and the adjusted file is already
             # rendered upright: repeating it makes viewers rotate the photo a second time.
@@ -125,6 +128,8 @@ def generate_xmp_file(
         if previous_toolkit:
             xml_doc.set("x:xmptk", previous_toolkit)
             if ElementTree.tostring(xml_doc, encoding="utf-8", xml_declaration=True) == existing:
+                if on_unchanged is not None and existing is not None and not dry_run:
+                    on_unchanged(existing)
                 return None
             xml_doc.set("x:xmptk", xmp_metadata.XMPToolkit)
 
@@ -136,8 +141,10 @@ def generate_xmp_file(
             else:
                 write_content(content)
     except Exception as error:
-        logger.warning("Could not write XMP sidecar %s: %s", sidecar_path, error)
         notify("xmp_failed", reason=failure)
+        if isinstance(asset_record, XMPMetadata):
+            raise ValueError(f"Could not write XMP sidecar {sidecar_path}: {error}") from error
+        logger.warning("Could not write XMP sidecar %s: %s", sidecar_path, error)
         return None
     notify("xmp_created" if existing is None else "xmp_modified", content)
     return None if dry_run else content

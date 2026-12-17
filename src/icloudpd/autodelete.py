@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Callable
 
 from icloudpd.autodelete_manifest import AutoDeleteManifest
-from icloudpd.quarantine import QuarantineError, quarantine_file
+from icloudpd.quarantine import QuarantineError, prepare_hardlinks, quarantine_file
 from icloudpd.sync_events import emit, observing
 from pyicloud_ipd.services.photos import PhotoLibrary
 
@@ -107,6 +107,24 @@ def autodelete_photos(
             manifest.generation,
             len(ordered_paths),
         )
+        prepared = {}
+        if quarantine is not None and len(ordered_paths) > 1:
+            if cancelled is not None and cancelled():
+                raise ValueError("auto-delete was cancelled")
+            try:
+                prepared = prepare_hardlinks(
+                    quarantine,
+                    asset_id,
+                    [(Path(p), *manifest.quarantine_entry(asset_id, p)) for p in ordered_paths],
+                    dry_run,
+                )
+                # Remove the anchor last so an interrupted transfer can always
+                # find it again, including after a destination name collision.
+                ordered_paths.sort(
+                    key=lambda p: Path(p) in prepared and prepared[Path(p)].anchor is None
+                )
+            except (OSError, ValueError, NotImplementedError) as error:
+                raise QuarantineError(f"{asset_id}: {error}") from error
         for path in ordered_paths:
             if cancelled is not None and cancelled():
                 raise ValueError("auto-delete was cancelled")
@@ -120,7 +138,14 @@ def autodelete_photos(
                     try:
                         relative, expected = manifest.quarantine_entry(asset_id, path)
                         quarantine_file(
-                            logger, Path(path), quarantine, relative, asset_id, expected, dry_run
+                            logger,
+                            Path(path),
+                            quarantine,
+                            relative,
+                            asset_id,
+                            expected,
+                            dry_run,
+                            prepared=prepared.get(Path(path)),
                         )
                     except (OSError, ValueError) as error:
                         raise QuarantineError(f"{path}: {error}") from error

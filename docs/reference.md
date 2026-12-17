@@ -705,6 +705,12 @@ code 2 without doing anything. The rejected combinations are listed with each op
     the source available for retry and the run exits with code 1. `--dry-run` previews the
     destinations without creating files. This setting also works with an existing manifest.
 
+    When several eligible media paths belong to one master and share an inode, the
+    transfer verifies one copy and recreates the links within the quarantine directory.
+    The mirror and quarantine can be on different filesystems. If links cannot be
+    created, the group stays in the mirror. A retry can reuse a verified partial
+    transfer. XMP sidecars remain separate. Equal content alone never forms a group.
+
     ```shell
     icloudpd --username me@example.com --directory /data/photos --auto-delete \
         --auto-delete-directory /data/icloudpd-trash
@@ -921,6 +927,47 @@ code 2 without doing anything. The rejected combinations are listed with each op
     ```{versionadded} 1.25.0
     ```
 
+(xmp-asset-hardlinks-parameter)=
+`--xmp-asset-hardlinks`
+
+:   Experimental. Give distinct Photos entries that share the same original, resource
+    and final path separate media names and independent XMP sidecars. Implies
+    [`--xmp-sidecar`](xmp-sidecar-parameter). Disabled by default.
+
+    On first use the lowest asset record name keeps the plain filename. Other entries
+    get a stable suffix derived from their own record name, for example
+    `IMG_0001-asset-16a36e86f6fed5d4.HEIC`. Both names refer to the same bytes.
+    Each has its own `.HEIC.xmp`, even when the current metadata matches.
+    Existing aliases keep their assignments.
+    Edits to the **media file** through either name affect both entries.
+
+    The downloader waits for a complete listing before creating links and writing
+    sidecars. It checks the iCloud master, resource checksum, type, variant and size.
+    Before linking an existing original it checks a tracked fingerprint or compares
+    the file with a stream from iCloud. This comparison can transfer the original
+    again without saving a second copy. A dry run reports proposed links but cannot
+    prove that the destination supports them. Unsupported hard links and occupied
+    destinations cause an error. Fix the cause and rerun. No copies are substituted.
+
+    Use a full download on a filesystem that supports hard links. Filters, ordinary
+    albums, incomplete indexing, `--xmp-sidecar-only`, `--only-print-filenames`,
+    `--set-exif-datetime`, `--prune-orphans` and iCloud deletion options (including
+    `--delete-list`) are incompatible. Live Photo videos and RAW alternatives are
+    checked separately. Distinct masters that share a path produce a warning and
+    keep their existing sidecar.
+
+    Keep [`--auto-delete`](auto-delete-parameter) enabled on a destination that
+    already has its manifest. All names remain owned by the original master. If only one
+    entry disappears, its files stay on disk while any reference remains. The group
+    becomes eligible for normal cleanup only after the last reference disappears
+    for two complete scans and Recently Deleted confirms the deletion. Disabling
+    this option does not remove previously created links.
+
+    If a separate pass also downloads the system album `--album "Recently Deleted"`,
+    use `--xmp-asset-hardlinks` on that pass too. Use its own destination, such as the
+    quarantine directory, without `--auto-delete`. This is the only supported album
+    selection. A legacy pass would write both records' metadata to the plain sidecar.
+
 (xmp-sidecar-only-parameter)=
 `--xmp-sidecar-only`
 
@@ -1023,3 +1070,10 @@ Keep `planned` operations separate from real downloads, XMP writes and
 quarantine transfers. A `purged` event represents direct local auto-delete.
 A verified transfer to the quarantine is reported as `quarantined`. Protect
 the results as private information. They contain file paths and identifiers.
+
+With `--xmp-asset-hardlinks`, `media_seen` reports each record's final path.
+`hardlink_created` and `hardlink_failed` describe local links separately from
+downloads. A `quarantined` event with `hardlink=true` refers to an additional
+name in the destination. Sizes describe logical files. XMP changes use
+`xmp_created`, `xmp_modified`, `xmp_preserved` and `xmp_failed` in both passes.
+Unchanged writer output produces no XMP event.

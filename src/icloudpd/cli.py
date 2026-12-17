@@ -20,7 +20,7 @@ from icloudpd.base import (
     read_delete_list,
     run_with_configs,
 )
-from icloudpd.config import GlobalConfig, UserConfig
+from icloudpd.config import GlobalConfig, UserConfig, hardlink_error
 from icloudpd.log_level import LogLevel
 from icloudpd.mfa_provider import MFAProvider
 from icloudpd.password_provider import PasswordProvider
@@ -178,6 +178,12 @@ def add_options_for_user(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
     cloned.add_argument(
         "--xmp-sidecar",
         help="Export additional data as XMP sidecar files (default: don't export)",
+        action="store_true",
+    )
+    cloned.add_argument(
+        "--xmp-asset-hardlinks",
+        help="Give each iCloud asset sharing an original its own hard link and XMP sidecar. "
+        "Requires a complete download and a filesystem supporting hard links. Implies --xmp-sidecar.",
         action="store_true",
     )
     cloned.add_argument(
@@ -601,7 +607,8 @@ def map_to_config(user_ns: argparse.Namespace) -> UserConfig:
         live_photo_directory=user_ns.live_photo_directory,
         screenshot_directory=user_ns.screenshot_directory,
         video_directory=user_ns.video_directory,
-        xmp_sidecar=user_ns.xmp_sidecar or user_ns.xmp_sidecar_only,
+        xmp_sidecar=user_ns.xmp_sidecar or user_ns.xmp_sidecar_only or user_ns.xmp_asset_hardlinks,
+        xmp_asset_hardlinks=user_ns.xmp_asset_hardlinks,
         force_size=user_ns.force_size,
         auto_delete=user_ns.auto_delete,
         auto_delete_directory=user_ns.auto_delete_directory,
@@ -728,6 +735,7 @@ def delete_list_error(global_ns: GlobalConfig, user_nses: Sequence[UserConfig]) 
                 ("--screenshot-directory", bool(user_ns.screenshot_directory)),
                 ("--video-directory", bool(user_ns.video_directory)),
                 ("--xmp-sidecar-only", user_ns.xmp_sidecar_only),
+                ("--xmp-asset-hardlinks", user_ns.xmp_asset_hardlinks),
                 ("--ignore-indexing-state", user_ns.ignore_indexing_state),
                 ("--prune-orphans", user_ns.prune_orphans),
                 ("--only-print-filenames", global_ns.only_print_filenames),
@@ -851,6 +859,10 @@ def cli() -> int:
 
         elif (delete_list_message := delete_list_error(global_ns, user_nses)) is not None:
             print(delete_list_message)
+            return 2
+
+        elif (link_error := hardlink_error(global_ns, user_nses)) is not None:
+            print(link_error)
             return 2
 
         elif not global_ns.mfa_auto_push and global_ns.mfa_provider == MFAProvider.WEBUI:
