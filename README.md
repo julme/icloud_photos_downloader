@@ -11,6 +11,64 @@ See [Documentation](https://icloud-photos-downloader.github.io/icloud_photos_dow
 
 Questions or need help? Ask in the [Discord](https://discord.gg/7NcW5UCjsU) or in [Discussions](https://github.com/icloud-photos-downloader/icloud_photos_downloader/discussions). Bugs and feature requests go to [Issues](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues).
 
+## What this fork adds
+
+The [`feature/photomirror-hardlinks` branch](https://github.com/julme/icloud_photos_downloader/tree/feature/photomirror-hardlinks)
+adds four changes for people who maintain a local mirror. Use a build from this branch
+for the options below. The release and package links in this README point to upstream.
+
+### One original, two Photos entries
+
+Two entries in Apple Photos can share the same original but have different captions,
+dates or orientations. If both resolve to the same filename, a single XMP sidecar
+can only describe one entry. See [issue #1569](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/1569).
+
+The experimental `--xmp-asset-hardlinks` option gives each entry a stable media
+name and its own XMP sidecar. It enables `--xmp-sidecar` automatically.
+
+| Photos entry | Media name | Independent sidecar |
+| --- | --- | --- |
+| First | `IMG_0001.HEIC` | `IMG_0001.HEIC.xmp` |
+| Second | `IMG_0001-asset-16a36e86f6fed5d4.HEIC` | `IMG_0001-asset-16a36e86f6fed5d4.HEIC.xmp` |
+
+Both names point to the same file on disk. **Editing the media through either name
+changes both entries.** Treat the media as read-only. Each viewer decides how to
+apply XMP metadata when rendering previews.
+
+This mode requires a complete listing and a filesystem that supports hard links.
+It checks the shared iCloud original and resource before linking. Matching filenames
+or identical bytes alone are insufficient. If one entry disappears, the group stays
+in the mirror while another entry still references the original.
+
+### Other changes for mirror users
+
+- **Recoverable local deletions.** Combine `--auto-delete` with
+  `--auto-delete-directory` to move eligible tracked files into a separate directory.
+  The downloader verifies the transfer and preserves shared media links within
+  the group. XMP files stay independent. Keep the quarantine outside gallery scans.
+- **Stable XMP files.** Upgrading icloudpd alone leaves existing sidecars and their
+  modification times unchanged. A change to the exported metadata still updates the sidecar.
+- **Run statistics.** A Python caller can [observe structured events](docs/reference.md#observing-a-mirror-run-from-python)
+  for inventories, downloads, links, XMP updates and quarantine transfers. The caller
+  chooses where to store the history. The standalone CLI creates no history database.
+
+### Preview a full mirror run
+
+Use separate, non-overlapping directories. For an existing mirror, retain the
+library, size and layout settings used to create its tracking manifest.
+
+```bash
+icloudpd --username me@example.com --directory /data/photos \
+  --xmp-asset-hardlinks --auto-delete \
+  --auto-delete-directory /data/icloudpd-trash --dry-run
+```
+
+The preview reports planned changes. It cannot verify hard-link support.
+Local removal requires two complete scans without the original and confirmation
+from Recently Deleted. If you also download the full `Recently Deleted` album,
+use a separate pass with `--xmp-asset-hardlinks` and omit `--auto-delete`.
+See the [branch reference](docs/reference.md) for compatibility and recovery details.
+
 ## iCloud Prerequisites
 
 To make iCloud Photo Downloader work, ensure the iCloud account is configured with the following settings, otherwise Apple Servers will return an ACCESS_DENIED error:
