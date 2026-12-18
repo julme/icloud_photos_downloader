@@ -15,6 +15,7 @@
 - fix: preserve XMP sidecars and their modification times when only the icloudpd version or commit changes
 - feat: expose optional structured notifications for mirror inventories, downloads, XMP updates and quarantine operations to Python callers
 - feat: give entries sharing an original separate XMP sidecars with `--xmp-asset-hardlinks`, preserve media links in quarantine and report per-record changes [#1569](https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues/1569)
+- fix: reject media paths that differ only in case on Windows before creating shared-original hard links or writing XMP sidecars
 
 ## 1.36.0 (2026-12-09)
 

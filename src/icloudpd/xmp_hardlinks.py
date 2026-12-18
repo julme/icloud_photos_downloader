@@ -129,7 +129,8 @@ class AssetHardlinks:
                 raise ValueError("missing asset identity")
             key = _key(path)
             media = self.media.get(key)
-            if media is not None and path != media.path:
+            # Windows Path equality ignores case. A shared key must match the exact spelling.
+            if media is not None and str(path) != str(media.path):
                 raise ValueError("filenames differ only in case or normalization")
             if media is None or media.master != photo.id or key in self.ambiguous:
                 media_type = "video" if photo.item_type == AssetItemType.MOVIE else "photo"

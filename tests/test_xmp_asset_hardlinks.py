@@ -7,7 +7,7 @@ import io
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from typing import Any
 from unittest import TestCase, mock
@@ -222,6 +222,32 @@ class HardLinkTest(TestCase):
             self.assertEqual(self.sync(Incomplete(items)), 1)
         self.assertFalse(any(self.root.glob("*.xmp")))
         self.assertFalse(any(self.root.glob("*-asset-*")))
+
+    def test_windows_path_equality_does_not_hide_case_collisions(self) -> None:
+        # Exercise Windows comparison rules on every test platform.
+        class WindowsPath(PureWindowsPath):
+            def resolve(self) -> PureWindowsPath:
+                return self
+
+        variant = AssetVersionSize.ORIGINAL
+        client = mock.MagicMock(spec=PyiCloudService)
+        plan = AssetHardlinks(LOGGER, True, None)
+        with (
+            mock.patch("icloudpd.xmp_hardlinks.Path", WindowsPath),
+            mock.patch.object(plan, "_verify_source") as verify,
+        ):
+            for name, photo in zip(("file.JPG", "FILE.JPG"), assets(), strict=True):
+                plan.add(
+                    str(self.root / name),
+                    str(self.root),
+                    photo,
+                    photo.versions[variant],
+                    variant,
+                    True,
+                    client,
+                )
+        self.assertTrue(plan.failed)
+        verify.assert_not_called()
 
     def test_mismatched_paths_and_name_collisions(self) -> None:
         a, b = assets()
